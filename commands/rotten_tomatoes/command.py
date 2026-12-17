@@ -6,6 +6,7 @@ what's in theaters or trending on streaming.
 Scrapes the RT website directly — no API key required.
 """
 
+import html as html_lib
 import re
 import json
 from typing import Any, List
@@ -21,6 +22,12 @@ from jarvis_command_sdk import (
     PreRouteResult,
     RequestInformation,
 )
+
+# Board tiles came with SDK 0.25.0; on an older node the command works and offers no tile.
+try:
+    from jarvis_command_sdk import BoardTile, ListTile, TileRow
+except ImportError:  # pragma: no cover - older SDK
+    BoardTile = ListTile = TileRow = None
 
 
 # --- Pre-route patterns ---
@@ -142,13 +149,20 @@ def browse_in_theaters() -> list[dict[str, Any]]:
     html = _fetch(f"{RT_BASE}/browse/movies_in_theaters/sort:popular")
 
     results: list[dict[str, Any]] = []
-    # Look for tile elements with scores
+    # Each movie's caption link: its URL, the critics' score ("44%", blank before reviews) and title.
     tiles = re.findall(
-        r'<a[^>]*href="(/m/[^"]+)"[^>]*>.*?'
-        r'<span[^>]*class="[^"]*p--small[^"]*"[^>]*>\s*([^<]+)',
+        r'<a[^>]*data-qa="discovery-media-list-item-caption"[^>]*href="(/m/[^"]+)".*?'
+        r'slot="criticsScore"[^>]*>\s*(\d*)%?\s*</rt-text>.*?'
+        r'data-qa="discovery-media-list-item-title"[^>]*>\s*([^<]+?)\s*</rt-text>',
         html,
         re.DOTALL,
     )
+    for href, score, title in tiles:
+        results.append({
+            "title": html_lib.unescape(title),
+            "tomatometer": int(score) if score else None,
+            "url": RT_BASE + href,
+        })
 
     # Fallback: parse search-page-media-row if present
     if not tiles:
@@ -261,6 +275,50 @@ class RottenTomatoesCommand(IJarvisCommand):
                 handler="_fp_in_theaters",
             ),
         ]
+
+    # ------------------------------------------------------------------
+    # Board tile
+    # ------------------------------------------------------------------
+    @property
+    def board_tiles(self) -> list:
+        if BoardTile is None:
+            return []
+        # The store's sample (SDK 0.26.0); an older SDK's BoardTile has no preview.
+        preview = {}
+        if "preview" in getattr(BoardTile, "__dataclass_fields__", {}):
+            preview["preview"] = ListTile(rows=[
+                TileRow("The Lantern Keeper", "94% Tomatometer", "movie-open"),
+                TileRow("Midnight Freight", "71% Tomatometer", "movie-open"),
+                TileRow("Paper Kingdoms", "88% Tomatometer", "movie-open"),
+                TileRow("Second Wind", "52% Tomatometer", "movie-open"),
+                TileRow("Below the Ice", "No Tomatometer yet", "movie-open"),
+            ], more=18)
+        return [
+            BoardTile(
+                id="in_theaters",
+                title="In theaters",
+                shape="list",
+                description="Popular movies in theaters now, with their Tomatometer scores",
+                refresh_seconds=21600,
+                **preview,
+            ),
+        ]
+
+    def tile_data(self, tile_id: str, params: dict, request_info: RequestInformation):
+        """The "in_theaters" tile: popular movies in theaters and their Tomatometer."""
+        if tile_id != "in_theaters":
+            raise ValueError(f"Unknown tile {tile_id!r}")
+        movies = browse_in_theaters()
+        if not movies:
+            raise ValueError("No movies found on Rotten Tomatoes' in-theaters page")
+        return ListTile(rows=[
+            TileRow(
+                m["title"],
+                f"{m['tomatometer']}% Tomatometer" if m["tomatometer"] is not None else "No Tomatometer yet",
+                "movie-open",
+            )
+            for m in movies
+        ])
 
     def _fp_in_theaters(self, match, voice_command: str) -> PreRouteResult | None:
         return PreRouteResult(arguments={"action": "in_theaters"})
